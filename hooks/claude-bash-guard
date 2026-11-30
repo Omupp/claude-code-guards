@@ -24,10 +24,11 @@ TRIGGER = re.compile(r'\bgit\b|\b(?:until|while)\b|\bp(?:kill|grep)\b|\b(?:grep|
 
 def load_protected(path):
     """Read the protected-paths file: one entry per line, lines starting with # are comments.
-      /abs/path/secrets.md   protect this file. Names that merely start with its name (secrets.md.bak-1) are
-                             protected too, and a recursive grep over a directory that contains it is denied.
-      secrets.md             a bare name protects files of that name in any directory
+      secrets.md             protect files with this name, or a name that starts with it (secrets.md.bak-1),
+                             in any directory. Matching is by file name: commands run after `cd` are caught too.
+      /abs/path/secrets.md   the same, and a recursive grep over a directory that contains the file is denied
       !secrets.md.README     exception: starts with a protected name but is safe to print
+    Wildcards, trailing comments and directories with spaces are not supported.
     Returns (regex for the names, regex for a whole path token, absolute paths), or (None, None, ()) when empty."""
     names, files, allow = [], [], []
     try:
@@ -61,19 +62,20 @@ def load_protected(path):
 SECRET, PATH_TOK, SECRET_FILES = (None, None, ()) if 'secrets' in DISABLED else load_protected(CONFIG)
 
 MSG_A = ('This file holds raw secret values and must not be printed (redacting it on the fly has failed before). '
-         'Allowed: wc -l, grep -c/-l/-q, stat, ls, test, cp, appending with >>, tee -a ... >/dev/null, sed -i. '
+         'Allowed: wc -l, grep -c/-l/-q, stat, ls, test, cp, mv, rm, source, appending with >>, '
+         'tee -a ... >/dev/null, sed -i. '
          'To use a value, read it inside $(...) and pass it straight to another command as an argument '
          '(never to echo or printf). '
-         'For any other edit, write a script to a file and run it.')
-MSG_B = ('git add -A / --all / . would stage new files that look like data or secrets. '
-         'Review the files below: add unwanted ones to .gitignore or move them out of the work tree. '
-         'If a file really belongs in the commit, stage it by name (staging by name is not blocked).')
+         'For any other edit, write a script to a file and run it (without printing the values).')
+MSG_B = ('git add -A / --all / . would stage new files that are hidden, larger than 2 MB, or named like data or secrets. '
+         'Stage the files that belong in the commit by name (staging by name is not blocked), '
+         'and add the ones that do not belong to .gitignore.')
 MSG_C_LOOP = ('This wait loop has no upper bound and can spin forever. '
               "Always cap it, e.g. timeout 300 bash -c 'until ...; do sleep 2; done' (a counter works too).")
 MSG_C_PKILL = ('This pkill -f / pgrep -f pattern also matches the command line that runs it (the bash -c argument), '
-               'so it kills its own shell or makes the watch loop never end. '
-               "Wrap the first character of the pattern in brackets (e.g. pkill -f '[a]pp.py'), "
-               'or look up the PID in a separate call first and then kill <PID>.')
+               'so it kills its own shell or makes a wait loop never end. '
+               "Wrap one literal character of the pattern in brackets (e.g. pkill -f '[a]pp.py'), "
+               'or list the processes with pgrep -af in a separate call first and then kill <PID>.')
 
 SKIP_WORDS = {'sudo', 'env', 'command', 'nice', 'time', 'nohup', 'exec', 'do', 'then', 'else', 'elif', 'if', '!', '{',
               'timeout', 'ionice', 'stdbuf', 'until', 'while'}
@@ -278,7 +280,26 @@ def _grep_quiet(argv):
 
 
 SAFE_A = {'wc', 'stat', 'ls', 'test', '[', '[[', 'chmod', 'chown', 'chgrp', 'touch', 'cp', 'sha256sum', 'md5sum',
-          'du', 'file', 'cd', 'export', 'local', 'readonly', 'declare'}
+          'du', 'file', 'cd', 'export', 'local', 'readonly', 'declare',
+          'mv', 'rm', 'ln', 'unlink', 'scp', 'rsync', 'source', '.'}
+GIT_QUIET = {'rm', 'mv', 'checkout', 'restore', 'reset', 'clean', 'check-ignore', 'ls-files', 'status'}
+ENV_FILE_OPT = re.compile(r'--env[-_]file(?:=|\s+)["\']?[^\s;|&<>"\']+')     # hands the file to a program, prints nothing
+OVERWRITE = re.compile(r'(?<![>&\d])>(?![>&])\s*["\']?([^\s;|&<>"\']+)')    # targets of > (not >>)
+
+
+def _git_sub(argv):
+    """The git subcommand, skipping global options such as -C dir"""
+    i = 1
+    while i < len(argv) and argv[i].startswith('-'):
+        i += 2 if argv[i] in GIT_ARG_OPTS else 1
+    return argv[i] if i < len(argv) else ''
+
+
+def _grep_files(argv):
+    """The file arguments of grep (everything after the pattern, or every argument when -e / -f gives the pattern)"""
+    short, longs = _flags(argv)
+    args = [a for a in argv[1:] if not a.startswith('-')]
+    return args if (short & set('ef') or longs & {'--regexp', '--file'}) else args[1:]
 ECHOISH = {'echo', 'printf', 'print', 'cat', 'tee', ''}
 
 
@@ -318,13 +339,20 @@ def check_secret(cmds, cwd):
         if not c.argv:                               # only an assignment such as F=/path/to/secret-file
             continue
         # appears only as the target of an append
-        rest = re.sub(r'>>\s*["\']?[^\s;|&<>]+', '', t)
+        rest = ENV_FILE_OPT.sub('', re.sub(r'>>\s*["\']?[^\s;|&<>]+', '', t))
         if not mentions(rest):
             continue
         if c.name in SAFE_A:
             pass
+        elif c.name in ('echo', 'printf') and not any(is_path(x) for x in OVERWRITE.findall(t)):
+            pass                                     # the name is only text (echo .env >> .gitignore)
+        elif c.name == 'git' and _git_sub(c.argv) in GIT_QUIET:
+            pass
         elif c.name in ('grep', 'egrep', 'fgrep', 'rg') and _grep_quiet(c.argv):
             pass
+        elif c.name in ('grep', 'egrep', 'fgrep', 'rg') and not any(is_path(a) for a in _grep_files(c.argv)):
+            if _recursive_hits(c, cwd):              # the name is only the pattern (grep .env .gitignore)
+                return MSG_A
         elif c.name == 'cmp' and '-s' in c.argv:
             pass
         elif c.name == 'find' and not any(a.startswith(('-exec', '-ok')) for a in c.argv):
@@ -515,7 +543,7 @@ def check_pkill(cmds, raw):
 # A fixed list (for t in a b c) and loops inside sudo bash -c '...' pass.
 MSG_D = ('This calls sudo once per item inside a loop (thousands of sudo calls flood the journal and the auth log). '
          "Wrap the loop in a single sudo, e.g. sudo bash -c 'for f in ...; do test ...; mv ...; done', "
-         'or batch the arguments: sudo find ... -exec ... {} + / xargs -0 sudo ....')
+         'or batch the arguments: sudo find ... -exec ... {} + or find ... -print0 | xargs -0 sudo ....')
 FOR_LOOP = re.compile(r'\bfor\s+\w+\s+in\b(.*?)(?:;|\n)\s*do\b(.*?)\bdone\b', re.S)
 WHILE_READ = re.compile(r'\bwhile\s+(?:IFS=\S*\s+)?read\b.*?\bdo\b(.*?)\bdone\b', re.S)
 # Targets are only the small per-file commands (test, cmp, mv, rm, ...).

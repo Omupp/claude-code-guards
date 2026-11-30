@@ -97,8 +97,15 @@ with open(os.path.join(sdir, ".lock"), "w") as lk:
     if ev == "SubagentStop":
         typ = re.sub(r"[^\w.-]", "", str(d.get("agent_type") or ""))
         mod = model_of_transcript(d.get("agent_transcript_path")) or (model_of_type(typ, d.get("cwd")) if typ else None)
-        pick = ([s for s in slots if typ and s[3] == typ] or [s for s in slots if mod and s[2] == mod]
-                or ([] if mod and mod not in LIMITS else slots))   # an unlimited class holds no slot
+        # Release the slot of the same class first: the same agent type can run under different models.
+        # A finished subagent of an unlimited class holds no slot, so nothing is released for it.
+        if mod and mod not in LIMITS:
+            pick = []
+        else:
+            pick = ([s for s in slots if mod and typ and s[2] == mod and s[3] == typ]
+                    or [s for s in slots if mod and s[2] == mod]
+                    or [s for s in slots if typ and s[3] == typ]
+                    or slots)
         if pick:
             os.remove(pick[0][1])
     elif ev == "PreToolUse":
@@ -113,9 +120,10 @@ with open(os.path.join(sdir, ".lock"), "w") as lk:
                 "hookEventName": "PreToolUse",
                 "permissionDecision": "deny",
                 "permissionDecisionReason":
-                    f"At most {LIMITS[mod]} {mod}-class subagents may run at once in this session "
-                    f"(limits: {LIMITS_TEXT}; other model classes are unlimited). "
-                    "Wait for the running ones to finish, or hand small tasks to a lighter model.",
+                    f"At most {LIMITS[mod]} {mod}-class subagent{'' if LIMITS[mod] == 1 else 's'} may run at once "
+                    f"in this session (limits: {LIMITS_TEXT}; other model classes are unlimited). "
+                    "Wait for the running ones to finish, or give small tasks to a lighter model class "
+                    "by setting the model parameter of the Agent call.",
             }}, ensure_ascii=False))
         else:
             tid = "".join(c for c in str(d.get("tool_use_id", "")) if c.isalnum() or c in "-_") or f"slot-{now}"

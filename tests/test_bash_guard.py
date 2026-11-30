@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Tests for hooks/claude-bash-guard. Run: python3 tests/test_bash_guard.py"""
-import importlib.machinery, importlib.util, json, os, subprocess, sys, tempfile
+import atexit, importlib.machinery, importlib.util, json, os, shutil, subprocess, sys, tempfile
+
+sys.dont_write_bytecode = True                   # do not leave hooks/__pycache__ behind
 
 HOOK = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'hooks', 'claude-bash-guard')
 TMP = tempfile.mkdtemp(prefix='guard-test-')
+atexit.register(shutil.rmtree, TMP, True)
 
 
 def load(config=None, disable=''):
@@ -188,6 +191,9 @@ expect('broken input', g.decide({'tool_name': 'Bash', 'tool_input': None}), Fals
 expect('.README exception (Bash)', bash('cat /etc/deploy-allow.README'), False)
 expect('name inside a longer word', bash('cat /srv/app/mySECRETS.md'), False)
 expect('backup of a protected file', bash('cd /srv/app && head SECRETS.md.old'), True)
+expect('same name in another directory', bash('cat /other/SECRETS.md'), True)
+expect('name as the pattern of a recursive grep over its directory', bash('grep -rn SECRETS.md /srv/app'), True)
+expect('name as the pattern elsewhere', bash('grep -n SECRETS.md /srv/docs/index.md'), False)
 
 g = load(None)                                   # no protected-paths file: rule A is off, the rest still works
 expect('no config: cat', bash('cat /srv/app/SECRETS.md'), False)
@@ -201,6 +207,18 @@ for cmd in ['cat .env', 'cat /srv/app/.env', 'head -3 ../.env.local', 'grep KEY 
 for cmd in ['cat .env.example', 'grep -c KEY .env', 'test -f .env && echo ok', 'cp .env.example .env', 'wc -l .env',
             'python3 -c "import os; print(len(os.environ))"', 'ls -la', 'echo "KEY=x" >> .env']:
     expect('.env: ' + cmd, bash(cmd), False)
+# everyday commands that name the file without printing it
+for cmd in ['echo .env >> .gitignore', 'echo ".env" > .gitignore', 'printf ".env\\n" >> .gitignore',
+            'grep ".env" .gitignore', 'ls -a | grep .env', 'grep -q .env .gitignore || echo .env >> .gitignore',
+            'git check-ignore .env', 'git ls-files .env', 'git rm --cached .env', 'git checkout .env',
+            'rm .env', 'mv .env .env.bak', 'mv .env.example .env', 'source .env', 'set -a; . .env; set +a',
+            'docker compose --env-file .env up -d', 'docker run --env-file .env image', 'node --env-file=.env app.js',
+            'scp .env host:/srv/app/', 'chmod 600 .env']:
+    expect('.env: ' + cmd, bash(cmd), False)
+for cmd in ['echo KEY=x > .env', 'grep KEY < .env', 'grep -e KEY .env', 'git diff .env', 'git add .env',
+            'git -C /srv/app diff .env', 'docker compose --env-file .env up -d && cat .env', 'echo "$(cat .env)"',
+            'printf "%s" "$(<.env)"', 'less .env', 'tar cf - .env']:
+    expect('.env: ' + cmd, bash(cmd), True)
 expect('.env: Read', g.decide({'tool_name': 'Read', 'tool_input': {'file_path': '/srv/app/.env'}}), True)
 expect('.env: Read example', g.decide({'tool_name': 'Read', 'tool_input': {'file_path': '/srv/app/.env.example'}}), False)
 

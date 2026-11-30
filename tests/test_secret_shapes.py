@@ -2,10 +2,11 @@
 """Tests for tools/secret-shapes. Run: python3 tests/test_secret_shapes.py
 
 The fake values below are assembled at run time so that this file itself contains nothing secret-shaped."""
-import os, subprocess, sys, tempfile, time
+import atexit, os, shutil, subprocess, sys, tempfile, time
 
 TOOL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'tools', 'secret-shapes')
 TMP = tempfile.mkdtemp(prefix='shapes-test-')
+atexit.register(shutil.rmtree, TMP, True)
 FAKE = 'x9Kq' * 8 + '0aB3'                      # 36 characters, letters and digits
 fails = 0
 
@@ -38,6 +39,7 @@ HITS = {
     'quoted YAML': 'db_password: "%s"' % FAKE,
     'bcrypt hash': 'passwordBcrypt: "$2a$10$' + 'N9qo8uLOickgx2ZMRZoMye' + 'IjZAgcfl7p92ldGxad68LJZdL17lhWy' + '"',
     'PEM private key': '-----BEGIN OPENSSH ' + 'PRIVATE KEY-----',
+    'PGP private key block': '-----BEGIN PGP ' + 'PRIVATE KEY BLOCK-----',
     'systemd SetCredential': 'SetCredential=' + 'api_token:%s' % FAKE,
     'upper-case hex': 'SECRET_KEY=%s' % ('A1B2C3D4' * 5),
 }

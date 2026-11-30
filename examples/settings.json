@@ -2,13 +2,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Bash",
-        "hooks": [
-          { "type": "command", "command": "$HOME/.local/bin/claude-bash-guard", "timeout": 8 }
-        ]
-      },
-      {
-        "matcher": "Read|Grep",
+        "matcher": "Bash|Read|Grep",
         "hooks": [
           { "type": "command", "command": "$HOME/.local/bin/claude-bash-guard", "timeout": 8 }
         ]

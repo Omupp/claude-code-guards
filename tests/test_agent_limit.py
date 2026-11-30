@@ -49,7 +49,7 @@ class Session:
         if not out:
             return True
         d = json.loads(out)['hookSpecificOutput']
-        assert d['permissionDecision'] == 'deny' and 'subagents may run at once' in d['permissionDecisionReason']
+        assert d['permissionDecision'] == 'deny' and 'may run at once' in d['permissionDecisionReason']
         return False
 
     def stop(self, agent_type='', transcript_model=None):
@@ -84,6 +84,16 @@ s.stop('reader', 'claude-haiku-4-5')
 expect('a finished haiku agent frees no opus slot', not s.start('builder'))
 s.stop('researcher')
 expect('a slot is released by agent type when there is no transcript', s.start('researcher') and not s.start('researcher'))
+
+# the same agent type under two model classes: a finished sonnet run must not free the opus slot
+t = Session('opus=1,sonnet=1')
+expect('mixed: opus slot taken', t.start('general-purpose') and not t.start('general-purpose'))
+expect('mixed: sonnet slot taken', t.start('general-purpose', model='sonnet') and not t.start('general-purpose', model='sonnet'))
+t.stop('general-purpose', 'claude-sonnet-4-5')
+expect('mixed: the sonnet slot is the one released', t.start('general-purpose', model='sonnet'))
+expect('mixed: the opus slot is still held', not t.start('general-purpose'))
+out = t.run({'hook_event_name': 'PreToolUse', 'tool_input': {}, 'tool_use_id': 'toolu_msg'})
+expect('singular in the message', 'At most 1 opus-class subagent may run' in out)
 
 # the OFF file disables the hook
 off = os.path.join(s.home, '.cache', 'claude-agent-limit', 'OFF')
