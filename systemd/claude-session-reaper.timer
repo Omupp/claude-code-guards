@@ -1,0 +1,10 @@
+[Unit]
+Description=Stop finished Claude Code remote-control sessions every 3 hours
+
+[Timer]
+OnBootSec=1h
+OnUnitActiveSec=3h
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,7 @@
+[Unit]
+Description=Stop finished Claude Code remote-control sessions
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/claude-session-reaper
+Nice=10

@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+# claude-agent-limit - a Claude Code hook that caps how many subagents run at once in one session, per model class.
+#   PreToolUse(Agent)  resolve the model class, count running subagents, take a slot, or deny when the class is full
+#   SubagentStop       resolve the finished subagent's model class (transcript -> agent type) and release its slot
+# Model classes are "haiku", "sonnet" and "opus"; anything else (inherit, unknown names) counts as "opus".
+# Classes without a limit are unlimited. Slots older than STALE seconds are dropped, so a missed
+# SubagentStop cannot wedge the hook.
+#
+# Configuration
+#   CLAUDE_AGENT_LIMITS="opus=4,sonnet=6"   limits per model class (this is the default); e.g. "opus=2,sonnet=4,haiku=8"
+#   touch ~/.cache/claude-agent-limit/OFF   disable the hook until the file is removed
+import fcntl, json, os, re, sys, time
+
+DEFAULT_LIMITS = {"opus": 4, "sonnet": 6}   # classes not listed here (haiku) are unlimited
+
+
+def load_limits(text):
+    """Parse "opus=4,sonnet=6". Anything unreadable falls back to the defaults."""
+    out = {}
+    try:
+        for part in text.split(","):
+            if part.strip():
+                k, v = part.split("=")
+                if k.strip().lower() not in ("opus", "sonnet", "haiku") or int(v) < 0:
+                    raise ValueError(part)
+                out[k.strip().lower()] = int(v)
+    except ValueError:
+        return dict(DEFAULT_LIMITS)
+    return out or dict(DEFAULT_LIMITS)
+
+
+LIMITS = load_limits(os.environ.get("CLAUDE_AGENT_LIMITS", ""))
+LIMITS_TEXT = ", ".join(f"{k} {v}" for k, v in LIMITS.items())
+STALE = 3 * 3600
+BASE = os.path.expanduser("~/.cache/claude-agent-limit")
+
+if os.path.exists(os.path.join(BASE, "OFF")):
+    sys.exit(0)  # temporarily disabled (remove the OFF file to re-enable)
+
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)  # unreadable input: fail open
+
+def norm(m):
+    m = str(m or "").lower()
+    for k in ("haiku", "sonnet"):
+        if k in m: return k
+    return "opus" if m else None   # opus, inherit and unknown names all go to the heavy class
+
+def model_of_type(t, cwd):
+    """Agent type -> model class (the model: line of .claude/agents/<type>.md in the project or in ~/.claude).
+    Unknown = same as the main session = opus"""
+    t = re.sub(r"[^\w.-]", "", str(t or ""))
+    for base in (os.path.join(cwd or "", ".claude/agents"), os.path.expanduser("~/.claude/agents")):
+        try:
+            head = open(os.path.join(base, t + ".md"), encoding="utf-8").read(2000)
+        except OSError:
+            continue
+        m = re.search(r"^model:\s*(\S+)", head, re.M)
+        return norm(m.group(1)) if m and m.group(1) != "inherit" else "opus"
+    return "opus"
+
+def model_of_transcript(p):
+    """Read the model that actually ran from the transcript of the finished subagent"""
+    try:
+        with open(p, "rb") as f:
+            f.seek(0, 2); f.seek(max(0, f.tell() - 200000)); tail = f.read().decode("utf-8", "replace")
+    except (OSError, TypeError):
+        return None
+    hits = re.findall(r'"model"\s*:\s*"(claude-[^"]+)"', tail)
+    return norm(hits[-1]) if hits else None
+
+sid = "".join(c for c in str(d.get("session_id", "none")) if c.isalnum() or c in "-_") or "none"
+sdir = os.path.join(BASE, sid)
+os.makedirs(sdir, exist_ok=True)
+
+with open(os.path.join(sdir, ".lock"), "w") as lk:
+    fcntl.flock(lk, fcntl.LOCK_EX)
+    now = time.time()
+    slots = []   # (mtime, path, model class, agent type)
+    for n in os.listdir(sdir):
+        if n.startswith("."):
+            continue
+        p = os.path.join(sdir, n)
+        try:
+            m = os.path.getmtime(p)
+        except OSError:
+            continue
+        if now - m > STALE:
+            os.remove(p); continue
+        parts = n.split("__")
+        slots.append((m, p, parts[0] if len(parts) == 3 else "opus", parts[1] if len(parts) == 3 else ""))
+    slots.sort()
+
+    ev = d.get("hook_event_name")
+    if ev == "SubagentStop":
+        typ = re.sub(r"[^\w.-]", "", str(d.get("agent_type") or ""))
+        mod = model_of_transcript(d.get("agent_transcript_path")) or (model_of_type(typ, d.get("cwd")) if typ else None)
+        pick = ([s for s in slots if typ and s[3] == typ] or [s for s in slots if mod and s[2] == mod]
+                or ([] if mod and mod not in LIMITS else slots))   # an unlimited class holds no slot
+        if pick:
+            os.remove(pick[0][1])
+    elif ev == "PreToolUse":
+        ti = d.get("tool_input") or {}
+        typ = re.sub(r"[^\w.-]", "", str(ti.get("subagent_type") or "general-purpose"))
+        mod = norm(ti.get("model")) if ti.get("model") else model_of_type(typ, d.get("cwd"))
+        if mod not in LIMITS:
+            sys.exit(0)  # unlimited class
+        used = sum(1 for s in slots if s[2] == mod)
+        if used >= LIMITS[mod]:
+            print(json.dumps({"hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason":
+                    f"At most {LIMITS[mod]} {mod}-class subagents may run at once in this session "
+                    f"(limits: {LIMITS_TEXT}; other model classes are unlimited). "
+                    "Wait for the running ones to finish, or hand small tasks to a lighter model.",
+            }}, ensure_ascii=False))
+        else:
+            tid = "".join(c for c in str(d.get("tool_use_id", "")) if c.isalnum() or c in "-_") or f"slot-{now}"
+            open(os.path.join(sdir, f"{mod}__{typ}__{tid}"), "w").close()

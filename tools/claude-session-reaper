@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+# claude-session-reaper - stop the finished sessions that `claude remote-control` leaves running.
+#
+# remote-control spawns one child process per conversation (roughly 250-400 MB each, more with MCP servers
+# and a browser attached) and does not stop it when the conversation ends. The children pile up, eat swap,
+# and once the session capacity is reached no new conversation can be opened.
+#
+# SIGTERM is sent only to processes that satisfy ALL of the following:
+#   (1) ~/.claude/sessions/<PID>.json has entrypoint=sdk-cli and a tmux field starting with "remote-control:"
+#   (2) the parent process is `claude remote-control`
+#   (3) status=idle, and statusUpdatedAt is at least --hours hours ago (default 12)
+#   (4) the start time in /proc/<PID>/stat equals procStart (guards against PID reuse)
+#   (5) it is not an ancestor of this script
+#   (6) CPU time over a 10 s sample is at most --max-ticks (default 30; idle sessions measured 14-17,
+#       sessions in the middle of writing a reply 35-46)
+# The conversation itself stays on the server and in the local jsonl transcript. Busy sessions are never touched.
+#
+# Usage: claude-session-reaper [--dry-run] [--hours 12] [--max-ticks 30]
+#   Meant to run from a systemd user timer (see systemd/). Output goes to the journal.
+import argparse, json, os, signal, sys, time
+from pathlib import Path
+
+SESS = Path.home() / ".claude" / "sessions"
+
+
+def stat(pid):
+    s = Path(f"/proc/{pid}/stat").read_text()
+    rest = s[s.rindex(")") + 2:].split()
+    # rest[1]=ppid, rest[11]=utime, rest[12]=stime, rest[19]=starttime
+    return int(rest[1]), int(rest[11]) + int(rest[12]), rest[19]
+
+
+def cmdline(pid):
+    return Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").strip()
+
+
+def ancestors():
+    out, p = set(), os.getpid()
+    while p > 1:
+        out.add(p)
+        try:
+            p = stat(p)[0]
+        except OSError:
+            break
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--hours", type=float, default=12)
+    ap.add_argument("--max-ticks", type=int, default=30)
+    a = ap.parse_args()
+
+    now_ms = time.time() * 1000
+    mine = ancestors()
+    alive, cand, stale = 0, [], 0
+    for f in sorted(SESS.glob("*.json")):
+        try:
+            pid = int(f.stem)
+            d = json.loads(f.read_text())
+        except (ValueError, OSError, json.JSONDecodeError):
+            continue
+        try:
+            ppid, _, start = stat(pid)
+        except OSError:
+            stale += 1
+            continue
+        if str(d.get("procStart")) != start:          # (4) another process now owns this PID
+            stale += 1
+            continue
+        if d.get("entrypoint") != "sdk-cli" or not str(d.get("tmux", "")).startswith("remote-control:"):
+            continue                                   # (1)
+        try:
+            parent = cmdline(ppid)
+        except OSError:
+            continue
+        if " remote-control" not in parent or "claude" not in parent:
+            continue                                   # (2)
+        alive += 1
+        idle_h = (now_ms - float(d.get("statusUpdatedAt") or now_ms)) / 3.6e6
+        if d.get("status") != "idle" or idle_h < a.hours:
+            continue                                   # (3)
+        if pid in mine:
+            continue                                   # (5)
+        cand.append((pid, start, idle_h, d.get("bridgeSessionId", "?")))
+
+    # (6) sample CPU for 10 s and drop the ones that are doing work
+    t0 = {}
+    for pid, *_ in cand:
+        try:
+            t0[pid] = stat(pid)[1]
+        except OSError:
+            pass
+    if cand:
+        time.sleep(10)
+    killed = []
+    for pid, start, idle_h, bsid in cand:
+        try:
+            _, ticks, start2 = stat(pid)
+            status = Path(f"/proc/{pid}/status").read_text()
+        except OSError:
+            continue
+        if start2 != start:
+            continue
+        dt = ticks - t0.get(pid, ticks)
+        if dt > a.max_ticks:
+            print(f"skip PID {pid} ({bsid}): idle {idle_h:.1f}h but used {dt} ticks in 10 s")
+            continue
+        rss = next((int(l.split()[1]) // 1024 for l in status.splitlines() if l.startswith("VmRSS")), 0)
+        print(f"{'(dry-run) ' if a.dry_run else ''}stop PID {pid} ({bsid}): idle {idle_h:.1f}h, {dt} ticks/10s, {rss}MB")
+        if not a.dry_run:
+            try:
+                os.kill(pid, signal.SIGTERM)
+                killed.append(pid)
+            except OSError as e:
+                print(f"  failed: {e}")
+
+    deadline = time.time() + 30
+    while killed and time.time() < deadline:
+        killed = [p for p in killed if Path(f"/proc/{p}").exists()]
+        time.sleep(1)
+    for p in killed:
+        print(f"  warning: PID {p} is still alive after 30 s (SIGKILL is never sent)")
+
+    print(f"remote-control children: {alive}, stop candidates: {len(cand)}, stale session files: {stale}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,589 @@
+#!/usr/bin/env python3
+# claude-bash-guard - a Claude Code hook (PreToolUse for Bash / Read / Grep).
+# Each rule exists because a written instruction ("never do X") was not enough and the mistake happened again.
+#   A. secrets    Never print files that hold raw secret values (listed in the config file).
+#                 Counting, existence checks, appending and in-place edits still pass.
+#   B. git-add    `git add -A` / `--all` / `.` is denied while suspicious untracked files exist
+#                 (hidden files, data- or secret-looking names, files over 2 MB).
+#   C. loop       Wait loops (`until` / `while` ... `sleep`) with no upper bound.
+#      pkill      `pkill -f` / `pgrep -f` patterns that match the very command line that runs them.
+#   D. sudo-loop  One `sudo` per item inside a loop over a list of unknown length.
+# Fail-open: on unreadable input or any internal error the hook stays silent and the tool call proceeds.
+#
+# Configuration
+#   ~/.config/claude-code-guards/protected-paths   files for rule A (see load_protected). Without it rule A is off.
+#   CLAUDE_GUARD_CONFIG=/path                      use another protected-paths file
+#   CLAUDE_GUARD_DISABLE=loop,pkill                turn rules off: secrets, git-add, loop, pkill, sudo-loop
+import fnmatch, json, os, re, shlex, subprocess, sys
+
+CONFIG = os.environ.get('CLAUDE_GUARD_CONFIG') or os.path.expanduser('~/.config/claude-code-guards/protected-paths')
+DISABLED = {x.strip() for x in os.environ.get('CLAUDE_GUARD_DISABLE', '').split(',') if x.strip()}
+INTERP = re.compile(r'(?:python[\d.]*|perl|ruby|node|php|lua)$')
+TRIGGER = re.compile(r'\bgit\b|\b(?:until|while)\b|\bp(?:kill|grep)\b|\b(?:grep|rg)\b')
+
+
+def load_protected(path):
+    """Read the protected-paths file: one entry per line, lines starting with # are comments.
+      /abs/path/secrets.md   protect this file. Names that merely start with its name (secrets.md.bak-1) are
+                             protected too, and a recursive grep over a directory that contains it is denied.
+      secrets.md             a bare name protects files of that name in any directory
+      !secrets.md.README     exception: starts with a protected name but is safe to print
+    Returns (regex for the names, regex for a whole path token, absolute paths), or (None, None, ()) when empty."""
+    names, files, allow = [], [], []
+    try:
+        lines = open(path, encoding='utf-8').read().splitlines()
+    except OSError:
+        return None, None, ()
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith('#'):
+            continue
+        if line.startswith('!'):
+            allow.append(os.path.basename(line[1:].strip()))
+            continue
+        line = os.path.expanduser(line)
+        base = os.path.basename(line.rstrip('/'))
+        if not base:
+            continue
+        names.append(base)
+        if line.startswith('/'):
+            files.append(os.path.normpath(line))
+    if not names:
+        return None, None, ()
+    alts = []
+    for n in sorted(set(names), key=len, reverse=True):
+        sufs = [re.escape(a[len(n):]) for a in allow if a.startswith(n) and len(a) > len(n)]
+        alts.append(re.escape(n) + ('(?!(?:%s))' % '|'.join(sufs) if sufs else ''))
+    core = r'(?<!\w)(?:%s)' % '|'.join(alts)
+    return re.compile(core), re.compile(r'(?:[^\s]*/)?%s[^\s/]*' % core), tuple(files)
+
+
+SECRET, PATH_TOK, SECRET_FILES = (None, None, ()) if 'secrets' in DISABLED else load_protected(CONFIG)
+
+MSG_A = ('This file holds raw secret values and must not be printed (redacting it on the fly has failed before). '
+         'Allowed: wc -l, grep -c/-l/-q, stat, ls, test, cp, appending with >>, tee -a ... >/dev/null, sed -i. '
+         'To use a value, read it inside $(...) and pass it straight to another command as an argument '
+         '(never to echo or printf). '
+         'For any other edit, write a script to a file and run it.')
+MSG_B = ('git add -A / --all / . would stage new files that look like data or secrets. '
+         'Review the files below: add unwanted ones to .gitignore or move them out of the work tree. '
+         'If a file really belongs in the commit, stage it by name (staging by name is not blocked).')
+MSG_C_LOOP = ('This wait loop has no upper bound and can spin forever. '
+              "Always cap it, e.g. timeout 300 bash -c 'until ...; do sleep 2; done' (a counter works too).")
+MSG_C_PKILL = ('This pkill -f / pgrep -f pattern also matches the command line that runs it (the bash -c argument), '
+               'so it kills its own shell or makes the watch loop never end. '
+               "Wrap the first character of the pattern in brackets (e.g. pkill -f '[a]pp.py'), "
+               'or look up the PID in a separate call first and then kill <PID>.')
+
+SKIP_WORDS = {'sudo', 'env', 'command', 'nice', 'time', 'nohup', 'exec', 'do', 'then', 'else', 'elif', 'if', '!', '{',
+              'timeout', 'ionice', 'stdbuf', 'until', 'while'}
+SUDO_ARG_OPTS = {'-u', '-g', '-C', '-D', '-h', '-p', '-U', '-T', '-r', '-t', '-k', '-s', '--signal', '--kill-after', '-n', '-c'}
+ASSIGN = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*=')
+
+
+class Cmd:
+    """One simple command. text = the command with substitutions ($(...)) masked, outer = first word of the
+    enclosing command (when inside a substitution), sep = the separator that follows"""
+    def __init__(self, text, outer, sep, top):
+        self.text, self.outer, self.sep, self.top = text, outer, sep, top
+        try:
+            toks = shlex.split(text, comments=False)
+        except ValueError:
+            toks = text.split()
+        self.assigns, self.kw = [], set()
+        i = 0
+        while i < len(toks):
+            t = toks[i]
+            if ASSIGN.match(t):
+                self.assigns.append(t)
+                i += 1
+            elif t in SKIP_WORDS:
+                self.kw.add(t)
+                i += 1
+                while i < len(toks) and toks[i].startswith('-'):      # e.g. sudo -u x, timeout -k 5
+                    i += 2 if toks[i] in SUDO_ARG_OPTS and t in ('sudo', 'timeout', 'nice', 'ionice') else 1
+                if t == 'timeout' and i < len(toks) and re.fullmatch(r'[\d.]+[smhd]?', toks[i]):
+                    i += 1
+            else:
+                break
+        self.argv = toks[i:]
+        self.name = os.path.basename(self.argv[0]) if self.argv else ''
+
+
+def _match_paren(s, i):
+    """i is the position right after a '('. Return the position of the matching ')' (quotes are skipped roughly)"""
+    depth, n = 1, len(s)
+    while i < n:
+        c = s[i]
+        if c == '\\':
+            i += 2
+            continue
+        if c == "'":
+            j = s.find("'", i + 1)
+            i = n if j < 0 else j + 1
+            continue
+        if c == '(':
+            depth += 1
+        elif c == ')':
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return n
+
+
+def parse(s, outer=None, top=True, out=None, depth=0):
+    """Split a command line into simple commands, descending into $(...), `...`, ( ... ) and bash -c '...'"""
+    if out is None:
+        out = []
+    if depth > 6:
+        return out
+    buf, subs, i, n = [], [], 0, len(s)
+
+    def flush(sep):
+        text = ''.join(buf).strip()
+        buf.clear()
+        mine = list(subs)
+        subs.clear()
+        if not text and not mine:
+            return
+        c = Cmd(text, outer, sep, top)
+        out.append(c)
+        key = c.name or ('=' if c.assigns else '')
+        for inner in mine:
+            parse(inner, key, False, out, depth + 1)
+        if c.name in ('bash', 'sh', 'zsh', 'dash') and '-c' in c.argv[1:]:
+            k = c.argv.index('-c', 1)
+            if k + 1 < len(c.argv):
+                parse(c.argv[k + 1], outer, False, out, depth + 1)
+        elif c.name == 'eval' and len(c.argv) > 1:
+            parse(' '.join(c.argv[1:]), outer, False, out, depth + 1)
+
+    while i < n:
+        c = s[i]
+        if c == '\\' and i + 1 < n:
+            buf.append(s[i:i + 2])
+            i += 2
+        elif c == "'":
+            j = s.find("'", i + 1)
+            j = n - 1 if j < 0 else j
+            buf.append(s[i:j + 1])
+            i = j + 1
+        elif c == '"':
+            j = i + 1
+            piece = ['"']
+            while j < n and s[j] != '"':
+                if s[j] == '\\' and j + 1 < n:
+                    piece.append(s[j:j + 2])
+                    j += 2
+                elif s.startswith('$(', j) and not s.startswith('$((', j):
+                    e = _match_paren(s, j + 2)
+                    subs.append(s[j + 2:e])
+                    piece.append('__SUBST__')
+                    j = e + 1
+                elif s[j] == '`':
+                    e = s.find('`', j + 1)
+                    e = n if e < 0 else e
+                    subs.append(s[j + 1:e])
+                    piece.append('__SUBST__')
+                    j = e + 1
+                else:
+                    piece.append(s[j])
+                    j += 1
+            piece.append('"')
+            buf.append(''.join(piece))
+            i = j + 1
+        elif s.startswith('$((', i):
+            e = s.find('))', i)
+            e = n if e < 0 else e + 2
+            buf.append(s[i:e])
+            i = e
+        elif s.startswith('$(', i) or s.startswith('<(', i) or s.startswith('>(', i):
+            e = _match_paren(s, i + 2)
+            subs.append(s[i + 2:e])
+            buf.append('__SUBST__')
+            i = e + 1
+        elif c == '`':
+            e = s.find('`', i + 1)
+            e = n if e < 0 else e
+            subs.append(s[i + 1:e])
+            buf.append('__SUBST__')
+            i = e + 1
+        elif s.startswith('&&', i) or s.startswith('||', i):
+            flush(s[i:i + 2])
+            i += 2
+        elif c in ';\n&|':
+            if c == '&' and (''.join(buf).rstrip().endswith(('>', '<')) or s.startswith('&>', i)):
+                buf.append(c)                    # 2>&1 and &> are not separators
+            else:
+                flush(c)
+            i += 1
+        elif c == '(' and not ''.join(buf).strip():
+            e = _match_paren(s, i + 1)           # the contents of ( ... ) belong to the same list
+            parse(s[i + 1:e], outer, top, out, depth + 1)
+            i = e + 1
+        else:
+            buf.append(c)
+            i += 1
+    flush('')
+    return out
+
+
+HEREDOC = re.compile(r'<<-?\s*(["\']?)([A-Za-z_][A-Za-z0-9_]*)\1')
+
+
+def strip_heredocs(raw):
+    """Remove heredoc bodies so their lines are not mistaken for commands. Bodies fed to a shell stay as commands.
+    Returns (command text, list of bodies fed to an interpreter)"""
+    lines, out, bodies, i = raw.split('\n'), [], [], 0
+    while i < len(lines):
+        line = lines[i]
+        out.append(line)
+        i += 1
+        for m in HEREDOC.finditer(line):
+            end, body = m.group(2), []
+            while i < len(lines) and lines[i].strip() != end:
+                body.append(lines[i])
+                i += 1
+            i += 1
+            head = line[:m.start()]
+            last = re.split(r'[;&|]', head)[-1]
+            words = [os.path.basename(w) for w in last.split() if not w.startswith('-') and not ASSIGN.match(w)
+                     and w not in SKIP_WORDS]
+            if words and words[0] in ('bash', 'sh', 'zsh', 'dash'):
+                out.extend(body)
+            elif words and INTERP.match(words[0]):
+                bodies.append('\n'.join(body))
+    return '\n'.join(out), bodies
+
+
+# ---------- A. files that hold secret values ----------
+def _flags(argv):
+    """Set of short option letters, and set of long options"""
+    short, longs = set(), set()
+    for a in argv[1:]:
+        if a == '--':
+            break
+        if a.startswith('--'):
+            longs.add(a.split('=', 1)[0])
+        elif a.startswith('-') and len(a) > 1:
+            short |= set(a[1:])
+    return short, longs
+
+
+def _grep_quiet(argv):
+    short, longs = _flags(argv)
+    return bool(short & set('clqL')) or bool(longs & {'--count', '--files-with-matches', '--files-without-match',
+                                                     '--quiet', '--silent'})
+
+
+SAFE_A = {'wc', 'stat', 'ls', 'test', '[', '[[', 'chmod', 'chown', 'chgrp', 'touch', 'cp', 'sha256sum', 'md5sum',
+          'du', 'file', 'cd', 'export', 'local', 'readonly', 'declare'}
+ECHOISH = {'echo', 'printf', 'print', 'cat', 'tee', ''}
+
+
+def check_secret(cmds, cwd):
+    if SECRET is None:
+        return None
+    names = set()                                   # variables that hold a protected path
+    for c in cmds:
+        for a in c.assigns + (c.argv[1:] if c.name in ('export', 'local', 'readonly', 'declare') else []):
+            if '=' in a and SECRET.search(a) and '__SUBST__' not in a:
+                names.add(a.split('=', 1)[0])
+    var = re.compile(r'\$\{?(?:%s)\b' % '|'.join(map(re.escape, names))) if names else None
+
+    def is_path(tok):
+        tok = tok.lstrip('<>0123456789&')
+        return bool(PATH_TOK.fullmatch(tok) or (var and var.search(tok) and ' ' not in tok))
+
+    def mentions(text):
+        if not (SECRET.search(text) or (var and var.search(text))):
+            return False
+        try:
+            toks = shlex.split(text)
+        except ValueError:
+            toks = text.split()
+        name = next((os.path.basename(x) for x in toks if not ASSIGN.match(x) and x not in SKIP_WORDS
+                     and not x.startswith('-')), '')
+        if INTERP.match(name):
+            return True                              # e.g. python -c "open('...')"
+        return any(is_path(x) for x in toks)
+
+    for c in cmds:
+        t = c.text
+        if not mentions(t):
+            if c.name in ('grep', 'egrep', 'fgrep', 'rg') and _recursive_hits(c, cwd):
+                return MSG_A
+            continue
+        if not c.argv:                               # only an assignment such as F=/path/to/secret-file
+            continue
+        # appears only as the target of an append
+        rest = re.sub(r'>>\s*["\']?[^\s;|&<>]+', '', t)
+        if not mentions(rest):
+            continue
+        if c.name in SAFE_A:
+            pass
+        elif c.name in ('grep', 'egrep', 'fgrep', 'rg') and _grep_quiet(c.argv):
+            pass
+        elif c.name == 'cmp' and '-s' in c.argv:
+            pass
+        elif c.name == 'find' and not any(a.startswith(('-exec', '-ok')) for a in c.argv):
+            pass
+        elif c.name == 'tee' and re.search(r'>\s*/dev/null', t) and (_flags(c.argv)[0] & {'a'} or '--append' in c.argv):
+            pass
+        elif c.name == 'sed' and any(a == '--in-place' or re.match(r'-[a-zA-Z]*i', a) for a in c.argv[1:]) \
+                and 'n' not in _flags(c.argv)[0]:
+            pass
+        elif c.outer is not None and c.outer not in ECHOISH and c.outer != '=' \
+                and c.name in ('awk', 'sed', 'grep', 'cut', 'jq', 'head', 'tail', 'cat'):
+            pass                                     # read inside $(...) and passed to another command as an argument
+        elif c.outer == '=' and c.name in ('awk', 'sed', 'grep', 'cut', 'jq', 'head', 'tail', 'cat'):
+            pass                                     # PW=$(...) (only stored in a variable)
+        else:
+            return MSG_A
+    return None
+
+
+def _recursive_hits(c, cwd):
+    """Is this a line-printing recursive grep over a directory that contains a protected file?"""
+    short, longs = _flags(c.argv)
+    rec = c.name == 'rg' or bool(short & set('rR')) or bool(longs & {'--recursive', '--dereference-recursive'})
+    if not rec or _grep_quiet(c.argv):
+        return False
+    if longs & {'--include', '--exclude', '--exclude-dir', '--glob', '--type', '--files'} or \
+            (c.name == 'rg' and short & set('gt')):
+        return False
+    paths = [a for a in c.argv[1:] if not a.startswith('-')][1:] or (['.'] if c.name == 'rg' else [])
+    for p in paths:
+        if '$' in p or '__SUBST__' in p:
+            continue
+        ap = os.path.normpath(os.path.join(cwd or '/', os.path.expanduser(p)))
+        if any(f == ap or f.startswith(ap.rstrip('/') + '/') for f in SECRET_FILES):
+            return True
+    return False
+
+
+RG_TYPES = {'md': {'md', 'markdown', 'mdx'}, 'markdown': {'md', 'markdown', 'mdx'}, 'yaml': {'yml', 'yaml'},
+            'config': {'cfg', 'conf', 'config', 'ini'}, 'txt': {'txt'}}
+
+
+def check_read(inp):
+    return MSG_A if SECRET and SECRET.search(os.path.basename(str(inp.get('file_path', '')))) else None
+
+
+def check_grep_tool(inp, cwd):
+    if SECRET is None or inp.get('output_mode') != 'content':
+        return None
+    p = os.path.normpath(os.path.join(cwd or '/', os.path.expanduser(str(inp.get('path') or '.'))))
+    if SECRET.search(os.path.basename(p)):
+        return MSG_A
+    hit = [f for f in SECRET_FILES if f.startswith(p.rstrip('/') + '/')]
+    if not hit:
+        return None
+    g = inp.get('glob')
+    if g and not any(fnmatch.fnmatch(os.path.basename(f), os.path.basename(str(g))) for f in hit):
+        return None
+    t = str(inp.get('type') or '')
+    if t:                                            # a file type filter: denied only when a protected file has that type
+        exts = {os.path.splitext(f)[1].lstrip('.').lower() for f in hit}
+        return MSG_A if exts & RG_TYPES.get(t, {t}) else None
+    return MSG_A
+
+
+# ---------- B. git add -A ----------
+GIT_ARG_OPTS = {'-C', '-c', '--git-dir', '--work-tree', '--namespace', '--exec-path'}
+
+
+OK_HIDDEN = re.compile(r'\.(?:gitignore|gitattributes|gitkeep|gitmodules|keep|editorconfig|dockerignore|npmrc|nvmrc|'
+                       r'swiftlint\.yml|swiftformat|swift-version|python-version|ruby-version|tool-versions|'
+                       r'prettierrc.*|eslintrc.*|prettierignore|eslintignore|clang-format|env\.example|env\.sample|'
+                       r'htaccess|mailmap|flake8|pylintrc|rustfmt\.toml|clippy\.toml)$')
+OK_HIDDEN_DIRS = {'.github', '.forgejo', '.gitea', '.vscode', '.claude', '.cargo', '.config', '.swiftpm', '.husky',
+                  '.devcontainer', '.idea', '.well-known', '.storybook'}
+BAD_EXT = re.compile(r'\.(?:env|db|sqlite3?|log|csv|tsv|pem|key|p12|p8|pfx|jks|keystore|mobileprovision|har|dump|'
+                     r'bak|tmp|out|ipa|apk|aab|zip|tar|gz|tgz|7z|pcap|cookies?)$|\.bak-|\.env\.', re.I)
+BAD_NAME = re.compile(r'secret|token|credential|password|passwd|cookie|private[-_]?key|id_rsa|id_ed25519', re.I)
+BIG = 2 * 1024 * 1024
+
+
+def suspicious(repo, rel):
+    """Should a human look at this new file before it is staged? (hidden file, data- or secret-looking name, over 2 MB)"""
+    parts = rel.rstrip('/').split('/')
+    base = parts[-1]
+    for d in parts[:-1]:
+        if d.startswith('.') and d not in OK_HIDDEN_DIRS:
+            return True
+    if base.startswith('.') and not OK_HIDDEN.fullmatch(base) and not rel.endswith('/'):
+        return True
+    if BAD_EXT.search(base) or BAD_NAME.search(base):
+        return not re.search(r'\.(?:swift|py|ts|tsx|js|jsx|rs|go|kt|java|c|h|cpp|md|sh|html|css)$', base)
+    try:
+        return os.path.getsize(os.path.join(repo, rel)) > BIG
+    except OSError:
+        return False
+
+
+def check_git_add(cmds, cwd):
+    here = cwd or os.getcwd()
+    for c in cmds:
+        if c.name == 'cd' and c.top:
+            arg = c.argv[1] if len(c.argv) > 1 else '~'
+            here = None if (here is None or '$' in arg or '__SUBST__' in arg) else \
+                os.path.normpath(os.path.join(here, os.path.expanduser(arg)))
+            continue
+        if c.name != 'git':
+            continue
+        d, i, a = here, 1, c.argv
+        while i < len(a) and a[i].startswith('-'):
+            if a[i] == '-C' and i + 1 < len(a):
+                p = a[i + 1]
+                d = None if (d is None or '$' in p or '__SUBST__' in p) else \
+                    os.path.normpath(os.path.join(d, os.path.expanduser(p)))
+            i += 2 if a[i] in GIT_ARG_OPTS else 1
+        if i >= len(a) or a[i] != 'add':
+            continue
+        rest = a[i + 1:]
+        if not any(x in ('-A', '--all', '--no-ignore-removal', '.', ':/', '*', './') for x in rest):
+            continue
+        if d is None or not os.path.isdir(d):
+            continue                                  # cannot verify: let it pass
+        whole = any(x in ('-A', '--all', '--no-ignore-removal', ':/') for x in rest)
+        try:
+            r = subprocess.run(['git', '-C', d, 'status', '--porcelain', '--untracked-files=all'] +
+                               ([] if whole else ['--', '.']), capture_output=True, text=True, timeout=4)
+        except (OSError, subprocess.SubprocessError):
+            continue                                  # git is slow or broken: let it pass
+        if r.returncode != 0:
+            continue
+        un = [l[3:].strip('"') for l in r.stdout.splitlines() if l.startswith('?? ')]
+        un = [f for f in un if suspicious(d, f)]
+        if un:
+            more = f' and {len(un) - 15} more' if len(un) > 15 else ''
+            return MSG_B + f' {len(un)} file(s): ' + ', '.join(un[:15]) + more
+    return None
+
+
+# ---------- C. wait loops / pkill -f ----------
+CAP = re.compile(r'\btimeout\b|\bSECONDS\b|\(\(|\s-(?:lt|le|gt|ge|eq|ne)\s|\bseq\b')
+PG_ARG_OPTS = {'-d', '-g', '-G', '-P', '-s', '-t', '-u', '-U', '-F', '-r', '--signal', '--ns', '--nslist',
+               '--pidfile', '--runstates', '--parent', '--pgroup', '--group', '--session', '--terminal', '--euid',
+               '--uid', '--delimiter', '-H', '--cgroup', '--env', '-O', '--older'}
+
+
+def check_loop(cmds, raw):
+    loop = any(c.kw & {'until', 'while'} and c.name != 'read' for c in cmds)
+    if loop and any(c.name == 'sleep' for c in cmds) and not CAP.search(raw):
+        return MSG_C_LOOP
+    return None
+
+
+def check_pkill(cmds, raw):
+    for k, c in enumerate(cmds):
+        if c.name not in ('pkill', 'pgrep'):
+            continue
+        if c.name == 'pgrep' and c.outer is None and not c.kw & {'until', 'while', 'if', 'elif', '!'}:
+            j = k                                    # only listing (the result is not used as a condition) is harmless
+            while cmds[j].sep == '|' and j + 1 < len(cmds):
+                j += 1
+            if cmds[j].sep in (';', '\n', ''):
+                continue
+        full, pat, i, a = False, None, 1, c.argv
+        while i < len(a):
+            x = a[i]
+            if x == '--full' or (re.fullmatch(r'-[a-z]+', x) and 'f' in x):
+                full = True
+            elif x in PG_ARG_OPTS:
+                i += 1
+            elif not x.startswith('-'):
+                pat = x
+                break
+            i += 1
+        if not full or not pat or '$' in pat or '__SUBST__' in pat:
+            continue
+        try:
+            hit = re.search(pat, raw) is not None
+        except re.error:
+            hit = pat in raw
+        if hit:
+            return MSG_C_PKILL
+    return None
+
+
+# ---------- D. one sudo per item inside a loop ----------
+# Only loops over a list of unknown length are denied: for ... in $(...), `...`, globs, variables, {a..b};
+# ... | while read; find -exec sudo ... \;; xargs -n1 / -I with sudo.
+# A fixed list (for t in a b c) and loops inside sudo bash -c '...' pass.
+MSG_D = ('This calls sudo once per item inside a loop (thousands of sudo calls flood the journal and the auth log). '
+         "Wrap the loop in a single sudo, e.g. sudo bash -c 'for f in ...; do test ...; mv ...; done', "
+         'or batch the arguments: sudo find ... -exec ... {} + / xargs -0 sudo ....')
+FOR_LOOP = re.compile(r'\bfor\s+\w+\s+in\b(.*?)(?:;|\n)\s*do\b(.*?)\bdone\b', re.S)
+WHILE_READ = re.compile(r'\bwhile\s+(?:IFS=\S*\s+)?read\b.*?\bdo\b(.*?)\bdone\b', re.S)
+# Targets are only the small per-file commands (test, cmp, mv, rm, ...).
+# Commands that run a handful of times (rsync, systemctl, ...) pass.
+SUDO_WORD = re.compile(r'(?<![\w./-])sudo\s+(?:-\S+\s+)*(?:test|\[|cmp|stat|mv|rm|cp|ln|diff|chown|chmod|readlink|realpath|md5sum|sha256sum)(?![\w.-])')
+GEN_LIST = re.compile(r'\$|`|[*?\[]|\{[^}]*\.\.[^}]*\}')
+FIND_EXEC = re.compile(r'-exec(?:dir)?\s+sudo\s+(?:-\S+\s+)*(?:test|cmp|stat|mv|rm|cp|ln|chown|chmod)\b[^;]*?\\;')
+XARGS_ONE = re.compile(r'\bxargs\b[^|;&\n]*?(?:-I\s*\S+|-n\s*1\b|-L\s*1\b|--max-args=1\b|--replace)[^|;&\n]*?\bsudo\s+(?:-\S+\s+)*(?:test|cmp|stat|mv|rm|cp|ln|chown|chmod)\b')
+
+
+def _strip_sudo_bash(raw):
+    # the quoted body of sudo bash -c '...' / sudo sh -c "..." is a single sudo: do not look inside
+    # quoted commands that run on an ssh remote (the remote machine's sudo) are skipped too
+    raw = re.sub(r"\bssh\b[^'\"\n;|&]*(?:'[^']*'|\"(?:[^\"\\]|\\.)*\")", 'ssh_remote', raw, flags=re.S)
+    return re.sub(r"\bsudo\s+(?:-\S+\s+)*(?:ba)?sh\s+-c\s+(?:'[^']*'|\"(?:[^\"\\]|\\.)*\")", 'sudo_bash_c', raw, flags=re.S)
+
+
+def check_sudo_loop(raw):
+    if 'sudo' not in raw:
+        return None
+    s = _strip_sudo_bash(raw)
+    for m in FOR_LOOP.finditer(s):
+        if GEN_LIST.search(m.group(1)) and SUDO_WORD.search(m.group(2)):
+            return MSG_D
+    for m in WHILE_READ.finditer(s):
+        if SUDO_WORD.search(m.group(1)):
+            return MSG_D
+    if FIND_EXEC.search(s) or XARGS_ONE.search(s):
+        return MSG_D
+    return None
+
+
+def decide(d):
+    tool, inp, cwd = d.get('tool_name'), d.get('tool_input') or {}, d.get('cwd')
+    if tool == 'Read':
+        return check_read(inp)
+    if tool == 'Grep':
+        return check_grep_tool(inp, cwd)
+    if tool != 'Bash':
+        return None
+    raw = str(inp.get('command', ''))
+    if 'sudo-loop' not in DISABLED and re.search(r'\bsudo\b', raw):
+        msg = check_sudo_loop(strip_heredocs(raw)[0])
+        if msg:
+            return msg
+    if not (TRIGGER.search(raw) or (SECRET and SECRET.search(raw))):
+        return None
+    raw, bodies = strip_heredocs(raw)
+    if SECRET and any(SECRET.search(b) for b in bodies):
+        return MSG_A
+    cmds = parse(raw)
+    return (check_secret(cmds, cwd)
+            or ('git-add' not in DISABLED and check_git_add(cmds, cwd))
+            or ('loop' not in DISABLED and check_loop(cmds, raw))
+            or ('pkill' not in DISABLED and check_pkill(cmds, raw))
+            or None)
+
+
+def main():
+    try:
+        d = json.load(sys.stdin)
+        msg = decide(d)
+    except Exception:
+        return                                        # unreadable input or internal error: fail open
+    if msg:
+        print(json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny',
+                                                 'permissionDecisionReason': msg}}, ensure_ascii=False))
+
+
+if __name__ == '__main__':
+    main()

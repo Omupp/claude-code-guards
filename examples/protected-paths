@@ -1,0 +1,11 @@
+# Files that hold raw secret values. claude-bash-guard (rule A) refuses to print them.
+# Copy this file to ~/.config/claude-code-guards/protected-paths and edit it.
+#
+#   /abs/path/file   protect this file, its backups (file.bak-1) and recursive greps over its directory
+#   name             a bare name protects files of that name in any directory
+#   !name            exception: starts with a protected name but is safe to print
+
+/srv/app/CREDENTIALS.md
+.env
+!.env.example
+!.env.sample
